@@ -161,6 +161,17 @@ if (document.readyState === 'loading') {
  *    - Fields: groupId (Ascending), unitId (Ascending), subtopicId (Ascending), ts (Ascending)
  */
 const renderedPosts = new Set();
+const rawPostCodes = new Map();
+
+function normalizeRawText(value) {
+  return typeof value === "string" ? value.replace(/\r\n?/g, "\n").trim() : "";
+}
+
+function clearPostsView() {
+  postsDiv.innerHTML = "";
+  renderedPosts.clear();
+  rawPostCodes.clear();
+}
 
 import { initializeApp } from "https://www.gstatic.com/firebasejs/11.0.1/firebase-app.js";
 import {
@@ -253,6 +264,14 @@ const qField = document.getElementById("question");
 const cField = document.getElementById("code");
 const unitTitle = document.getElementById("unitTitle");
 const searchInput = document.getElementById("searchInput");
+const editPostModal = document.getElementById("editPostModal");
+const editQuestionInput = document.getElementById("editQuestionInput");
+const editCodeInput = document.getElementById("editCodeInput");
+const closeEditModalBtn = document.getElementById("closeEditModalBtn");
+const cancelEditBtn = document.getElementById("cancelEditBtn");
+const saveEditBtn = document.getElementById("saveEditBtn");
+
+let editingPostId = null;
 
 let currentUser = null;
 let currentUnit = null;
@@ -660,8 +679,7 @@ function selectSubtopic(unitId, unitName, subtopicId, subtopicName, subtopicElem
   }
   
   unitTitle.textContent = `${unitName} - ${subtopicName}`;
-  postsDiv.innerHTML = "";
-  renderedPosts.clear();
+  clearPostsView();
   toggleCodeBox();
   listenPosts();
 }
@@ -677,10 +695,45 @@ function selectUnit(id, name, event) {
   const clicked = event && event.target ? event.target.closest(".unit") : null;
   if (clicked) clicked.classList.add("active");
   unitTitle.textContent = name;
-  postsDiv.innerHTML = "";
-  renderedPosts.clear();
+  clearPostsView();
   toggleCodeBox();
   listenPosts();
+}
+
+function buildCodeBlock(postId, rawCode) {
+  const codeBlock = document.createElement("div");
+  codeBlock.className = "code-block";
+
+  const pre = document.createElement("pre");
+  pre.id = `code-${postId}`;
+  pre.textContent = rawCode;
+
+  const copyBtn = document.createElement("button");
+  copyBtn.className = "copy-btn";
+  copyBtn.type = "button";
+  copyBtn.textContent = "📋 Copy";
+  copyBtn.onclick = () => window.copyCode(postId);
+
+  codeBlock.appendChild(pre);
+  codeBlock.appendChild(copyBtn);
+  return codeBlock;
+}
+
+function updatePostCodeDOM(card, postId, rawCode) {
+  const codeSlot = card.querySelector(`#code-slot-${postId}`);
+  if (!codeSlot) return;
+
+  codeSlot.innerHTML = "";
+  if (rawCode) {
+    rawPostCodes.set(postId, rawCode);
+    card.classList.add("with-code");
+    card.classList.remove("question-only");
+    codeSlot.appendChild(buildCodeBlock(postId, rawCode));
+  } else {
+    rawPostCodes.delete(postId);
+    card.classList.remove("with-code");
+    card.classList.add("question-only");
+  }
 }
 
 // Render Post
@@ -688,15 +741,12 @@ async function renderPost(id, p) {
   if (renderedPosts.has(id)) return;
   renderedPosts.add(id);
 
+  const rawQuestion = normalizeRawText(p.question);
+  const rawCode = normalizeRawText(p.code);
+
   const card = document.createElement("div");
   card.className = "post-card";
   card.id = `post-${id}`;
-  
-  if (p.code && p.code.trim()) {
-    card.classList.add("with-code");
-  } else {
-    card.classList.add("question-only");
-  }
 
   let avgRating = "0.0";
   if (!id.startsWith("temp-")) {
@@ -708,14 +758,8 @@ async function renderPost(id, p) {
       : "0.0";
   }
 
-  const codeSection = p.code ? `
-    <div class="code-block">
-      <pre id="code-${id}">${p.code}</pre>
-      <button class="copy-btn" onclick="copyCode('${id}')">📋 Copy</button>
-    </div>
-  ` : '';
-
-  const commentsCount = (p.comments || []).length;
+  const comments = p.comments || [];
+  const commentsCount = comments.length;
   const isOwnPost = currentUser && currentUser.email === p.userEmail;
 
   card.innerHTML = `
@@ -728,9 +772,9 @@ async function renderPost(id, p) {
         </div>
       </div>
     ` : ''}
-    <h3 id="question-${id}">${p.question}</h3>
-    ${codeSection}
-    <div><small>by ${p.userName || "Anonymous"} • ${new Date(p.ts).toLocaleString()}</small></div>
+    <h3 id="question-${id}"></h3>
+    <div class="code-slot" id="code-slot-${id}"></div>
+    <div><small id="meta-${id}"></small></div>
 
     <div class="rating" id="rating-${id}">
       ${[1, 2, 3, 4, 5].map(n => 
@@ -744,11 +788,7 @@ async function renderPost(id, p) {
         💬 ${commentsCount > 0 ? `${commentsCount} Comments` : 'Add Comment'}
       </button>
       <div class="comments-list" id="comments-${id}">
-        <div id="comments-container-${id}">
-          ${(p.comments || []).map(c => 
-            `<div class="comment"><b>${c.user}</b>: ${c.text}</div>`
-          ).join("")}
-        </div>
+        <div id="comments-container-${id}"></div>
         <div class="comment-input-section">
           <input id="comment-input-${id}" placeholder="Add a comment...">
           <button onclick="addComment('${id}')">Send</button>
@@ -756,6 +796,21 @@ async function renderPost(id, p) {
       </div>
     </div>
   `;
+
+  card.querySelector(`#question-${id}`).textContent = rawQuestion;
+  updatePostCodeDOM(card, id, rawCode);
+  card.querySelector(`#meta-${id}`).textContent = `by ${p.userName || "Anonymous"} • ${new Date(p.ts).toLocaleString()}`;
+
+  const commentsContainer = card.querySelector(`#comments-container-${id}`);
+  comments.forEach((c) => {
+    const commentDiv = document.createElement("div");
+    commentDiv.className = "comment";
+    const authorBold = document.createElement("b");
+    authorBold.textContent = c.user || "Anonymous";
+    commentDiv.appendChild(authorBold);
+    commentDiv.appendChild(document.createTextNode(`: ${c.text || ""}`));
+    commentsContainer.appendChild(commentDiv);
+  });
 
   postsDiv.appendChild(card);
 
@@ -795,15 +850,41 @@ async function renderPost(id, p) {
 }
 
 // Global functions
+function fallbackCopyText(text) {
+  const helper = document.createElement("textarea");
+  helper.value = text;
+  helper.setAttribute("readonly", "");
+  helper.style.position = "fixed";
+  helper.style.opacity = "0";
+  document.body.appendChild(helper);
+  helper.select();
+  const ok = document.execCommand("copy");
+  document.body.removeChild(helper);
+  return ok;
+}
+
 window.copyCode = function(postId) {
   const codeElement = document.getElementById(`code-${postId}`);
-  const text = codeElement.textContent;
-  navigator.clipboard.writeText(text).then(() => {
-    const btn = codeElement.nextElementSibling;
+  const text = rawPostCodes.has(postId)
+    ? rawPostCodes.get(postId)
+    : (codeElement ? codeElement.textContent : "");
+  if (!text) return;
+
+  const showCopied = () => {
+    const btn = codeElement ? codeElement.nextElementSibling : null;
+    if (!btn) return;
     const originalText = btn.textContent;
     btn.textContent = "✓ Copied!";
     setTimeout(() => btn.textContent = originalText, 2000);
-  });
+  };
+
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(showCopied).catch(() => {
+      if (fallbackCopyText(text)) showCopied();
+    });
+  } else if (fallbackCopyText(text)) {
+    showCopied();
+  }
 };
 
 window.toggleComments = function(postId) {
@@ -822,6 +903,62 @@ window.togglePostMenu = function(postId) {
   menu.classList.toggle('show');
 };
 
+function closeEditModal() {
+  editingPostId = null;
+  if (editPostModal) {
+    editPostModal.classList.remove("show");
+    editPostModal.setAttribute("aria-hidden", "true");
+  }
+}
+
+if (closeEditModalBtn) closeEditModalBtn.onclick = closeEditModal;
+if (cancelEditBtn) cancelEditBtn.onclick = closeEditModal;
+if (editPostModal) {
+  editPostModal.addEventListener("click", (e) => {
+    if (e.target === editPostModal) closeEditModal();
+  });
+}
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && editingPostId) closeEditModal();
+});
+
+if (saveEditBtn) {
+  saveEditBtn.onclick = async () => {
+    if (!editingPostId || !currentUser) return;
+    const postId = editingPostId;
+    const trimmedQuestion = normalizeRawText(editQuestionInput.value);
+    const trimmedCode = normalizeRawText(editCodeInput.value);
+
+    if (!trimmedQuestion && !trimmedCode) {
+      alert("Enter a question or code");
+      return;
+    }
+
+    try {
+      const postRef = doc(db, "posts", postId);
+      await updateDoc(postRef, {
+        question: trimmedQuestion,
+        code: trimmedCode,
+        editedAt: Date.now()
+      });
+
+      const questionEl = document.getElementById(`question-${postId}`);
+      if (questionEl) questionEl.textContent = trimmedQuestion;
+
+      const card = document.getElementById(`post-${postId}`);
+      if (card) updatePostCodeDOM(card, postId, trimmedCode);
+
+      const menu = document.getElementById(`post-menu-${postId}`);
+      if (menu) menu.classList.remove("show");
+
+      closeEditModal();
+      alert("Post updated successfully!");
+    } catch (error) {
+      alert("Error updating post: " + error.message);
+    }
+  };
+}
+
 window.editPost = async function(postId) {
   if (!currentUser) return alert("Login first");
   
@@ -835,31 +972,13 @@ window.editPost = async function(postId) {
   if (postData.userEmail !== currentUser.email) {
     return alert("You can only edit your own posts");
   }
-  
-  const newQuestion = prompt("Edit your question:", postData.question);
-  if (newQuestion === null) return;
-  
-  const newCode = prompt("Edit your code:", postData.code || "");
-  if (newCode === null) return;
-  
-  try {
-    await updateDoc(postRef, {
-      question: newQuestion.trim(),
-      code: newCode.trim(),
-      editedAt: Date.now()
-    });
-    
-    document.getElementById(`question-${postId}`).textContent = newQuestion.trim();
-    const codeElement = document.getElementById(`code-${postId}`);
-    if (codeElement) {
-      codeElement.textContent = newCode.trim();
-    }
-    
-    alert("Post updated successfully!");
-    document.getElementById(`post-menu-${postId}`).classList.remove('show');
-  } catch (error) {
-    alert("Error updating post: " + error.message);
-  }
+
+  editingPostId = postId;
+  editQuestionInput.value = postData.question || "";
+  editCodeInput.value = postData.code || "";
+  editPostModal.classList.add("show");
+  editPostModal.setAttribute("aria-hidden", "false");
+  editCodeInput.focus();
 };
 
 window.deletePost = async function(postId) {
@@ -885,6 +1004,7 @@ window.deletePost = async function(postId) {
     if (postCard) {
       postCard.remove();
       renderedPosts.delete(postId);
+      rawPostCodes.delete(postId);
     }
     
     alert("Post deleted successfully!");
@@ -925,8 +1045,7 @@ function listenPosts() {
   }
 
   console.log("Loading posts for:", currentUnit, "group:", selectedGroupId);
-  postsDiv.innerHTML = "";
-  renderedPosts.clear();
+  clearPostsView();
 
   let q;
   
@@ -980,6 +1099,7 @@ function listenPosts() {
           if (postCard) {
             postCard.remove();
             renderedPosts.delete(docId);
+            rawPostCodes.delete(docId);
           }
         }
       });
@@ -1024,8 +1144,8 @@ postBtn.onclick = async () => {
   if (!currentUnit) return alert("Select a unit first");
   if (!selectedGroupId) return alert("Select a group first");
 
-  const q = qField.value.trim();
-  const c = cField.value.trim();
+  const q = normalizeRawText(qField.value);
+  const c = normalizeRawText(cField.value);
   if (!q && !c) return alert("Enter a question or code");
 
   const isAdmin = checkAdminStatus(currentUser.email);
@@ -1062,6 +1182,7 @@ postBtn.onclick = async () => {
     const tempCard = document.getElementById(`post-${tempId}`);
     if (tempCard) tempCard.remove();
     renderedPosts.delete(tempId);
+    rawPostCodes.delete(tempId);
   } catch (err) {
     alert("Error posting: " + err.message);
   }
@@ -1089,15 +1210,13 @@ searchInput.oninput = async () => {
 
   if (text === "") {
     isSearching = false;
-    postsDiv.innerHTML = "";
-    renderedPosts.clear();
+    clearPostsView();
     listenPosts();
     return;
   }
 
   isSearching = true;
-  postsDiv.innerHTML = "";
-  renderedPosts.clear();
+  clearPostsView();
 
   let q;
   

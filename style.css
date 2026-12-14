@@ -652,6 +652,8 @@ body {
   margin-bottom: 12px;
   font-size: 18px;
   padding-right: 30px;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .code-block {
@@ -666,6 +668,9 @@ pre {
   overflow-x: auto;
   color: #a5d6ff;
   font-size: 13px;
+  font-family: 'Courier New', monospace;
+  white-space: pre;
+  tab-size: 4;
   border: 1px solid rgba(255, 255, 255, 0.05);
 }
 
@@ -921,4 +926,112 @@ pre {
   #sidebar-toggle {
     display: none;
   }
+}
+
+/* ========================================
+   EDIT POST MODAL
+   ======================================== */
+
+.edit-modal {
+  display: none;
+  position: fixed;
+  inset: 0;
+  background: rgba(5, 8, 22, 0.75);
+  backdrop-filter: blur(6px);
+  z-index: 2000;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.edit-modal.show {
+  display: flex;
+}
+
+.edit-modal-content {
+  width: 100%;
+  max-width: 600px;
+  background: rgba(20, 24, 48, 0.96);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 16px;
+  padding: 20px;
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.5);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.edit-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: white;
+}
+
+.edit-modal-close {
+  background: none;
+  border: none;
+  color: rgba(255, 255, 255, 0.7);
+  font-size: 24px;
+  cursor: pointer;
+  line-height: 1;
+}
+
+.edit-modal-close:hover {
+  color: white;
+}
+
+.edit-modal-label {
+  color: rgba(255, 255, 255, 0.8);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.edit-modal-content textarea {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  background: rgba(255, 255, 255, 0.05);
+  color: white;
+  font-size: 14px;
+  font-family: inherit;
+  resize: vertical;
+}
+
+#editCodeInput {
+  font-family: 'Courier New', monospace;
+  white-space: pre;
+  tab-size: 4;
+}
+
+.edit-modal-content textarea:focus {
+  outline: none;
+  border-color: rgba(102, 126, 234, 0.6);
+}
+
+.edit-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 6px;
+}
+
+.edit-btn-cancel, .edit-btn-save {
+  padding: 9px 18px;
+  border-radius: 8px;
+  border: none;
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 14px;
+}
+
+.edit-btn-cancel {
+  background: rgba(255, 255, 255, 0.12);
+  color: white;
+}
+
+.edit-btn-save {
+  background: rgba(16, 185, 129, 0.9);
+  color: white;
 }

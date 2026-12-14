@@ -51,9 +51,27 @@
     <div id="postInput">
       <div class="input-group">
         <textarea id="question" placeholder="Enter your question"></textarea>
-        <textarea id="code" placeholder="Enter your code here"></textarea>
+        <textarea id="code" placeholder="Enter your code here" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
       </div>
       <button id="postBtn">Post</button>
+    </div>
+  </div>
+
+  <!-- Edit Post Modal -->
+  <div id="editPostModal" class="edit-modal" aria-hidden="true">
+    <div class="edit-modal-content">
+      <div class="edit-modal-header">
+        <h3>Edit Post</h3>
+        <button type="button" id="closeEditModalBtn" class="edit-modal-close" aria-label="Close edit modal">&times;</button>
+      </div>
+      <label class="edit-modal-label" for="editQuestionInput">Question</label>
+      <textarea id="editQuestionInput" rows="3" placeholder="Enter your question"></textarea>
+      <label class="edit-modal-label" for="editCodeInput">Code (raw text)</label>
+      <textarea id="editCodeInput" rows="8" placeholder="Enter your code here" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+      <div class="edit-modal-actions">
+        <button type="button" id="cancelEditBtn" class="edit-btn-cancel">Cancel</button>
+        <button type="button" id="saveEditBtn" class="edit-btn-save">Save</button>
+      </div>
     </div>
   </div>
 
