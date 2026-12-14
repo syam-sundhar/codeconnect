@@ -160,19 +160,29 @@ if (document.readyState === 'loading') {
  *    - Fields: groupId (Ascending), unitId (Ascending), ts (Ascending)
  *    - Fields: groupId (Ascending), unitId (Ascending), subtopicId (Ascending), ts (Ascending)
  */
+const POSTS_PAGE_SIZE = 40;
 const renderedPosts = new Set();
-const rawPostCodes = new Map();
 const unitPostsMap = new Map();
 let unsubscribePosts = null;
+let oldestLoadedTs = null;
+let hasMoreOlderPosts = false;
+let loadedOlderPages = false;
+let isLoadingOlder = false;
 
 function normalizeRawText(value) {
   return typeof value === "string" ? value.replace(/\r\n?/g, "\n").trim() : "";
 }
 
+function updateLoadOlderButton() {
+  if (!loadOlderBtn) return;
+  loadOlderBtn.style.display = hasMoreOlderPosts && !isSearching ? "inline-block" : "none";
+  loadOlderBtn.disabled = isLoadingOlder;
+  loadOlderBtn.textContent = isLoadingOlder ? "Loading older..." : "↑ Load older messages";
+}
+
 function clearPostsView() {
   postsDiv.innerHTML = "";
   renderedPosts.clear();
-  rawPostCodes.clear();
 }
 
 function stopPostsListener() {
@@ -196,15 +206,19 @@ import {
   addDoc,
   getDocs,
   updateDoc,
+  deleteDoc,
   doc,
   onSnapshot,
   query,
   orderBy,
+  limitToLast,
+  endBefore,
   setDoc,
   getDoc,
   where,
   arrayUnion,
   initializeFirestore,
+  persistentLocalCache,
   persistentMultipleTabManager
 } from "https://www.gstatic.com/firebasejs/11.0.1/firebase-firestore.js";
 
@@ -239,7 +253,10 @@ const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const provider = new GoogleAuthProvider();
 const db = initializeFirestore(app, {
-  localCache: persistentMultipleTabManager()
+  localCache: persistentLocalCache({
+    tabManager: persistentMultipleTabManager(),
+    cacheSizeBytes: 15 * 1024 * 1024
+  })
 });
 
 // Function to check if a user is admin
@@ -278,6 +295,7 @@ const qField = document.getElementById("question");
 const cField = document.getElementById("code");
 const unitTitle = document.getElementById("unitTitle");
 const searchInput = document.getElementById("searchInput");
+const loadOlderBtn = document.getElementById("loadOlderBtn");
 const editPostModal = document.getElementById("editPostModal");
 const editQuestionInput = document.getElementById("editQuestionInput");
 const editCodeInput = document.getElementById("editCodeInput");
@@ -360,6 +378,10 @@ onAuthStateChanged(auth, (user) => {
     currentUser = null;
     stopPostsListener();
     unitPostsMap.clear();
+    oldestLoadedTs = null;
+    hasMoreOlderPosts = false;
+    loadedOlderPages = false;
+    updateLoadOlderButton();
     clearPostsView();
     userInfo.innerHTML = "";
     loginBtn.style.display = "block";
@@ -740,8 +762,9 @@ function buildCodeBlock(postId, rawCode) {
   const copyBtn = document.createElement("button");
   copyBtn.className = "copy-btn";
   copyBtn.type = "button";
+  copyBtn.dataset.action = "copy";
+  copyBtn.dataset.postId = postId;
   copyBtn.textContent = "📋 Copy";
-  copyBtn.onclick = () => window.copyCode(postId);
 
   codeBlock.appendChild(pre);
   codeBlock.appendChild(copyBtn);
@@ -752,26 +775,27 @@ function updatePostCodeDOM(card, postId, rawCode) {
   const codeSlot = card.querySelector(`#code-slot-${postId}`);
   if (!codeSlot) return;
 
-  const existingRaw = rawPostCodes.get(postId) || "";
-  if (rawCode && existingRaw === rawCode && codeSlot.firstElementChild) {
+  const existingPre = codeSlot.querySelector(`#code-${postId}`);
+  if (rawCode && existingPre && existingPre.textContent === rawCode) {
     return;
   }
 
   codeSlot.innerHTML = "";
   if (rawCode) {
-    rawPostCodes.set(postId, rawCode);
     card.classList.add("with-code");
     card.classList.remove("question-only");
     codeSlot.appendChild(buildCodeBlock(postId, rawCode));
   } else {
-    rawPostCodes.delete(postId);
     card.classList.remove("with-code");
     card.classList.add("question-only");
   }
 }
 
-function computeAvgRating(ratings) {
-  return ratings && ratings.length
+function computeAvgRating(p) {
+  const ratings = p && p.userRatings
+    ? Object.values(p.userRatings)
+    : (p && p.ratings ? p.ratings : []);
+  return ratings.length
     ? (ratings.reduce((a, b) => a + b, 0) / ratings.length).toFixed(1)
     : "0.0";
 }
@@ -781,11 +805,17 @@ function formatPostMeta(p, pendingWrite) {
   return pendingWrite ? `${base} • 🕒 Sending...` : base;
 }
 
-function renderCommentsIntoContainer(commentsContainer, toggleBtn, comments) {
+function renderCommentsIntoContainer(commentsContainer, toggleBtn, comments, forceRender = false) {
   if (toggleBtn) {
     toggleBtn.textContent = `💬 ${comments.length > 0 ? `${comments.length} Comments` : "Add Comment"}`;
   }
   if (!commentsContainer) return;
+
+  const commentsList = commentsContainer.parentElement;
+  const isVisible = commentsList && commentsList.classList.contains("visible");
+  if (!forceRender && !isVisible) {
+    return;
+  }
 
   commentsContainer.innerHTML = "";
   const fragment = document.createDocumentFragment();
@@ -842,7 +872,7 @@ function updatePostCard(id, p, pendingWrite = false) {
     metaEl.textContent = formatPostMeta(p, pendingWrite);
   }
 
-  const avgRating = computeAvgRating(p.ratings);
+  const avgRating = computeAvgRating(p);
   const avgEl = card.querySelector(`#avg-${id}`);
   if (avgEl) avgEl.textContent = `(${avgRating})`;
   card.querySelectorAll(`#rating-${id} span`).forEach((s, i) => {
@@ -855,7 +885,7 @@ function updatePostCard(id, p, pendingWrite = false) {
   renderCommentsIntoContainer(commentsContainer, toggleBtn, comments);
 }
 
-// Render Post (synchronous for instant WhatsApp-like rendering)
+// Render Post (synchronous, lazy comment DOM, delegated events)
 function renderPost(id, p, options = {}) {
   const { targetContainer = postsDiv, pendingWrite = false } = options;
   if (renderedPosts.has(id)) {
@@ -867,7 +897,7 @@ function renderPost(id, p, options = {}) {
   const rawQuestion = normalizeRawText(p.question);
   const rawCode = normalizeRawText(p.code);
   const ts = Number(p.ts || 0);
-  const avgRating = computeAvgRating(p.ratings);
+  const avgRating = computeAvgRating(p);
   const comments = p.comments || [];
   const commentsCount = comments.length;
   const isOwnPost = currentUser && currentUser.email === p.userEmail;
@@ -876,14 +906,15 @@ function renderPost(id, p, options = {}) {
   card.className = "post-card";
   card.id = `post-${id}`;
   card.dataset.ts = String(ts);
+  card.dataset.postId = id;
 
   card.innerHTML = `
     ${isOwnPost ? `
       <div class="post-menu">
-        <button class="post-menu-btn" onclick="togglePostMenu('${id}')">⋮</button>
+        <button type="button" class="post-menu-btn" data-action="toggle-menu" data-post-id="${id}">⋮</button>
         <div class="post-menu-dropdown" id="post-menu-${id}">
-          <button class="post-menu-item" onclick="editPost('${id}')">✏️ Edit</button>
-          <button class="post-menu-item delete" onclick="deletePost('${id}')">🗑️ Delete</button>
+          <button type="button" class="post-menu-item" data-action="edit" data-post-id="${id}">✏️ Edit</button>
+          <button type="button" class="post-menu-item delete" data-action="delete" data-post-id="${id}">🗑️ Delete</button>
         </div>
       </div>
     ` : ''}
@@ -893,20 +924,20 @@ function renderPost(id, p, options = {}) {
 
     <div class="rating" id="rating-${id}">
       ${[1, 2, 3, 4, 5].map(n => 
-        `<span data-star="${n}" class="${n <= Math.round(Number(avgRating)) ? 'filled' : ''}">⭐</span>`
+        `<span data-star="${n}" data-post-id="${id}" class="${n <= Math.round(Number(avgRating)) ? 'filled' : ''}">⭐</span>`
       ).join("")}
       <small id="avg-${id}">(${avgRating})</small>
     </div>
 
     <div class="comments-section">
-      <button class="comments-toggle" onclick="toggleComments('${id}')">
+      <button type="button" class="comments-toggle" data-action="toggle-comments" data-post-id="${id}">
         💬 ${commentsCount > 0 ? `${commentsCount} Comments` : 'Add Comment'}
       </button>
       <div class="comments-list" id="comments-${id}">
         <div id="comments-container-${id}"></div>
         <div class="comment-input-section">
-          <input id="comment-input-${id}" placeholder="Add a comment...">
-          <button onclick="addComment('${id}')">Send</button>
+          <input class="comment-input-field" id="comment-input-${id}" data-post-id="${id}" placeholder="Add a comment...">
+          <button type="button" data-action="add-comment" data-post-id="${id}">Send</button>
         </div>
       </div>
     </div>
@@ -916,55 +947,74 @@ function renderPost(id, p, options = {}) {
   updatePostCodeDOM(card, id, rawCode);
   card.querySelector(`#meta-${id}`).textContent = formatPostMeta(p, pendingWrite);
 
-  const commentsContainer = card.querySelector(`#comments-container-${id}`);
-  renderCommentsIntoContainer(commentsContainer, null, comments);
-
-  const commentInput = card.querySelector(`#comment-input-${id}`);
-  if (commentInput) {
-    commentInput.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && !e.shiftKey) {
-        e.preventDefault();
-        window.addComment(id);
-      }
-    });
-  }
-
   insertCardInOrder(targetContainer, card, ts);
+}
 
-  if (!id.startsWith("temp-")) {
-    card.querySelectorAll(`#rating-${id} span`).forEach((star) => {
-      star.onclick = async (e) => {
-        if (!currentUser) return alert("Login first");
-        const rating = parseInt(e.target.dataset.star);
+async function ratePost(postId, rating) {
+  if (!currentUser) return alert("Login first");
+  if (!rating || postId.startsWith("temp-")) return;
 
-        const userEmail = currentUser.email;
-        const docRef = doc(db, "posts", id);
-        const postSnap = await getDoc(docRef);
-        const postData = postSnap.data();
+  const userEmail = currentUser.email;
+  const cached = unitPostsMap.get(postId);
+  const docRef = doc(db, "posts", postId);
 
-        const userRatings = postData.userRatings || {};
-        if (userRatings[userEmail]) {
-          alert("You've already rated this post!");
-          return;
-        }
+  let userRatings = cached && cached.userRatings ? { ...cached.userRatings } : null;
+  if (!userRatings) {
+    const postSnap = await getDoc(docRef);
+    const postData = postSnap.exists() ? postSnap.data() : {};
+    userRatings = { ...(postData.userRatings || {}) };
+  }
 
-        userRatings[userEmail] = rating;
-        const allRatings = Object.values(userRatings);
-        const newAvg = allRatings.reduce((a, b) => a + b, 0) / allRatings.length;
+  if (userRatings[userEmail]) {
+    alert("You've already rated this post!");
+    return;
+  }
 
-        card.querySelector(`#avg-${id}`).innerText = `(${newAvg.toFixed(1)})`;
-        card.querySelectorAll(`#rating-${id} span`).forEach((s, i) => {
-          s.classList.toggle('filled', i < rating);
-        });
+  userRatings[userEmail] = rating;
+  const allRatings = Object.values(userRatings);
+  const newAvg = allRatings.reduce((a, b) => a + b, 0) / allRatings.length;
 
-        await updateDoc(docRef, {
-          ratings: allRatings,
-          userRatings,
-        });
-      };
+  const card = document.getElementById(`post-${postId}`);
+  if (card) {
+    const avgEl = card.querySelector(`#avg-${postId}`);
+    if (avgEl) avgEl.textContent = `(${newAvg.toFixed(1)})`;
+    card.querySelectorAll(`#rating-${postId} span`).forEach((s, i) => {
+      s.classList.toggle("filled", i < rating);
     });
   }
+
+  await updateDoc(docRef, { userRatings });
 }
+
+// Single delegated event listeners on postsDiv instead of per-card closures
+postsDiv.addEventListener("click", (e) => {
+  const starEl = e.target.closest("[data-star]");
+  if (starEl) {
+    ratePost(starEl.dataset.postId, parseInt(starEl.dataset.star, 10));
+    return;
+  }
+
+  const actionEl = e.target.closest("[data-action]");
+  if (!actionEl) return;
+
+  const { action, postId } = actionEl.dataset;
+  if (!postId) return;
+
+  if (action === "copy") window.copyCode(postId);
+  else if (action === "toggle-menu") window.togglePostMenu(postId);
+  else if (action === "edit") window.editPost(postId);
+  else if (action === "delete") window.deletePost(postId);
+  else if (action === "toggle-comments") window.toggleComments(postId);
+  else if (action === "add-comment") window.addComment(postId);
+});
+
+postsDiv.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey && e.target.classList.contains("comment-input-field")) {
+    e.preventDefault();
+    const postId = e.target.dataset.postId;
+    if (postId) window.addComment(postId);
+  }
+});
 
 // Global functions
 function fallbackCopyText(text) {
@@ -982,9 +1032,8 @@ function fallbackCopyText(text) {
 
 window.copyCode = function(postId) {
   const codeElement = document.getElementById(`code-${postId}`);
-  const text = rawPostCodes.has(postId)
-    ? rawPostCodes.get(postId)
-    : (codeElement ? codeElement.textContent : "");
+  const cached = unitPostsMap.get(postId);
+  const text = (cached && cached.code) || (codeElement ? codeElement.textContent : "");
   if (!text) return;
 
   const showCopied = () => {
@@ -1006,7 +1055,17 @@ window.copyCode = function(postId) {
 
 window.toggleComments = function(postId) {
   const commentsList = document.getElementById(`comments-${postId}`);
-  commentsList.classList.toggle('visible');
+  if (!commentsList) return;
+  const isOpening = !commentsList.classList.contains("visible");
+  commentsList.classList.toggle("visible");
+
+  if (isOpening) {
+    const cached = unitPostsMap.get(postId);
+    const commentsContainer = document.getElementById(`comments-container-${postId}`);
+    const card = document.getElementById(`post-${postId}`);
+    const toggleBtn = card ? card.querySelector(".comments-toggle") : null;
+    renderCommentsIntoContainer(commentsContainer, toggleBtn, cached ? (cached.comments || []) : [], true);
+  }
 };
 
 window.togglePostMenu = function(postId) {
@@ -1115,7 +1174,22 @@ window.deletePost = async function(postId) {
   if (!confirm("Are you sure you want to delete this post?")) return;
   
   try {
-    await updateDoc(postRef, { deleted: true });
+    try {
+      await deleteDoc(postRef);
+    } catch (deleteErr) {
+      if (deleteErr.code === "permission-denied") {
+        await updateDoc(postRef, {
+          deleted: true,
+          question: "",
+          code: "",
+          comments: [],
+          ratings: [],
+          userRatings: {}
+        });
+      } else {
+        throw deleteErr;
+      }
+    }
     unitPostsMap.delete(postId);
     removePostFromDOM(postId);
     alert("Post deleted successfully!");
@@ -1167,10 +1241,94 @@ function removePostFromDOM(docId) {
     postCard.remove();
   }
   renderedPosts.delete(docId);
-  rawPostCodes.delete(docId);
 }
 
-// Listen for posts
+function buildPostsBaseConstraints() {
+  const constraints = [
+    where("groupId", "==", selectedGroupId),
+    where("unitId", "==", currentUnit.id)
+  ];
+  if (currentUnit.isMentor && currentUnit.subtopicId) {
+    constraints.push(where("subtopicId", "==", currentUnit.subtopicId));
+  }
+  return constraints;
+}
+
+function toCompactPostRecord(docId, docData, pendingWrite) {
+  const record = {
+    id: docId,
+    question: docData.question || "",
+    code: docData.code || "",
+    userName: docData.userName || "",
+    userEmail: docData.userEmail || "",
+    ts: docData.ts || 0,
+    comments: docData.comments || [],
+    userRatings: docData.userRatings || null,
+    _pendingWrite: pendingWrite
+  };
+  if (!record.userRatings && docData.ratings && docData.ratings.length) {
+    record.ratings = docData.ratings;
+  }
+  return record;
+}
+
+async function loadOlderPosts() {
+  if (!currentUnit || !selectedGroupId || !hasMoreOlderPosts || isLoadingOlder || oldestLoadedTs === null) {
+    return;
+  }
+
+  isLoadingOlder = true;
+  updateLoadOlderButton();
+
+  try {
+    const olderQuery = query(
+      collection(db, "posts"),
+      ...buildPostsBaseConstraints(),
+      orderBy("ts", "asc"),
+      endBefore(oldestLoadedTs),
+      limitToLast(POSTS_PAGE_SIZE)
+    );
+    const snap = await getDocs(olderQuery);
+
+    if (snap.empty) {
+      hasMoreOlderPosts = false;
+      return;
+    }
+
+    loadedOlderPages = true;
+    hasMoreOlderPosts = snap.docs.length === POSTS_PAGE_SIZE;
+    oldestLoadedTs = snap.docs[0].data().ts ?? oldestLoadedTs;
+
+    const prevScrollHeight = postsDiv.scrollHeight;
+    const fragment = document.createDocumentFragment();
+    snap.docs.forEach((docu) => {
+      const docData = docu.data();
+      const docId = docu.id;
+      if (docData.isTemp || docData.deleted) return;
+      unitPostsMap.set(docId, toCompactPostRecord(docId, docData, false));
+      if (!isSearching && !renderedPosts.has(docId)) {
+        renderPost(docId, docData, { targetContainer: fragment, pendingWrite: false });
+      }
+    });
+
+    if (fragment.childNodes.length > 0) {
+      postsDiv.insertBefore(fragment, postsDiv.firstChild);
+      postsDiv.scrollTop = postsDiv.scrollHeight - prevScrollHeight;
+    }
+  } catch (error) {
+    console.error("Error loading older posts:", error);
+    alert("Error loading older posts: " + error.message);
+  } finally {
+    isLoadingOlder = false;
+    updateLoadOlderButton();
+  }
+}
+
+if (loadOlderBtn) {
+  loadOlderBtn.addEventListener("click", loadOlderPosts);
+}
+
+// Listen for latest posts page (bounded memory & bandwidth)
 function listenPosts() {
   if (!currentUnit) {
     console.log("No current unit selected");
@@ -1184,46 +1342,56 @@ function listenPosts() {
 
   stopPostsListener();
   unitPostsMap.clear();
+  oldestLoadedTs = null;
+  hasMoreOlderPosts = false;
+  loadedOlderPages = false;
+  updateLoadOlderButton();
   clearPostsView();
 
-  let q;
-  
-  if (currentUnit.isMentor && currentUnit.subtopicId) {
-    q = query(
-      collection(db, "posts"),
-      where("groupId", "==", selectedGroupId),
-      where("unitId", "==", currentUnit.id),
-      where("subtopicId", "==", currentUnit.subtopicId),
-      orderBy("ts", "asc")
-    );
-  } else {
-    q = query(
-      collection(db, "posts"),
-      where("groupId", "==", selectedGroupId),
-      where("unitId", "==", currentUnit.id),
-      orderBy("ts", "asc")
-    );
-  }
+  const q = query(
+    collection(db, "posts"),
+    ...buildPostsBaseConstraints(),
+    orderBy("ts", "asc"),
+    limitToLast(POSTS_PAGE_SIZE)
+  );
 
   unsubscribePosts = onSnapshot(q, { includeMetadataChanges: true }, (snapshot) => {
     const changes = snapshot.docChanges({ includeMetadataChanges: true });
     const isInitialBatch = renderedPosts.size === 0 && !isSearching;
     const fragment = isInitialBatch ? document.createDocumentFragment() : null;
     let shouldScrollToBottom = false;
+    const hasAddedChange = changes.some((c) => c.type === "added");
+
+    if (!loadedOlderPages && snapshot.docs.length > 0) {
+      oldestLoadedTs = snapshot.docs[0].data().ts ?? null;
+      hasMoreOlderPosts = snapshot.docs.length >= POSTS_PAGE_SIZE;
+    } else if (snapshot.docs.length === 0) {
+      hasMoreOlderPosts = false;
+    }
+    updateLoadOlderButton();
 
     changes.forEach((change) => {
       const docData = change.doc.data();
       const docId = change.doc.id;
       const pendingWrite = change.doc.metadata.hasPendingWrites;
 
-      if (docData.isTemp || docData.deleted || change.type === "removed") {
+      if (change.type === "removed") {
+        // Ignore sliding-window eviction when user explicitly loaded older pages
+        if (loadedOlderPages && hasAddedChange && change.oldIndex === 0) {
+          return;
+        }
         unitPostsMap.delete(docId);
         if (!isSearching) removePostFromDOM(docId);
         return;
       }
 
-      const postRecord = { id: docId, ...docData, _pendingWrite: pendingWrite };
-      unitPostsMap.set(docId, postRecord);
+      if (docData.isTemp || docData.deleted) {
+        unitPostsMap.delete(docId);
+        if (!isSearching) removePostFromDOM(docId);
+        return;
+      }
+
+      unitPostsMap.set(docId, toCompactPostRecord(docId, docData, pendingWrite));
 
       if (isSearching) return;
 
@@ -1311,14 +1479,11 @@ postBtn.onclick = () => {
     groupId: selectedGroupId,
     unitId: currentUnit.id,
     ts: Date.now(),
-    comments: [],
-    ratings: [],
-    deleted: false
+    comments: []
   };
 
   if (currentUnit.isMentor && currentUnit.subtopicId) {
     newPost.subtopicId = currentUnit.subtopicId;
-    newPost.subtopicName = currentUnit.subtopicName;
   }
 
   const postRef = doc(collection(db, "posts"));
@@ -1359,11 +1524,13 @@ searchInput.oninput = () => {
 
   if (text === "") {
     isSearching = false;
+    updateLoadOlderButton();
     renderPostsFromCache();
     return;
   }
 
   isSearching = true;
+  updateLoadOlderButton();
   clearPostsView();
 
   const results = [];

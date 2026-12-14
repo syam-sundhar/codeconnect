@@ -557,10 +557,9 @@ body {
   margin-bottom: 20px;
   border-radius: 16px;
   position: relative;
-  backdrop-filter: blur(10px);
   border: 1px solid rgba(255, 255, 255, 0.1);
   box-shadow: 0 8px 32px rgba(0, 0, 0, 0.3);
-  transition: all 0.3s ease;
+  transition: transform 0.2s ease, box-shadow 0.2s ease;
   max-width: 65%;
 }
 
@@ -570,15 +569,38 @@ body {
 }
 
 .post-card.question-only {
-  background: rgba(239, 68, 68, 0.15);
+  background: rgba(239, 68, 68, 0.2);
   border-left: 4px solid rgba(239, 68, 68, 0.6);
   margin-right: auto;
 }
 
 .post-card.with-code {
-  background: rgba(16, 185, 129, 0.15);
+  background: rgba(16, 185, 129, 0.2);
   border-left: 4px solid rgba(16, 185, 129, 0.6);
   margin-left: auto;
+}
+
+.load-older-btn {
+  align-self: center;
+  margin-bottom: 10px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(102, 126, 234, 0.45);
+  background: rgba(102, 126, 234, 0.22);
+  color: white;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.2s ease;
+}
+
+.load-older-btn:hover:not(:disabled) {
+  background: rgba(102, 126, 234, 0.4);
+}
+
+.load-older-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 .post-menu {

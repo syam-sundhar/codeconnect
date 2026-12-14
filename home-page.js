@@ -17,7 +17,9 @@ import {
   onSnapshot,
   query,
   orderBy,
+  limit,
   initializeFirestore,
+  persistentLocalCache,
   persistentMultipleTabManager,
   serverTimestamp
 } from "https://www.gstatic.com/firebasejs/11.0.1/firebase-firestore.js";
@@ -48,7 +50,10 @@ const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const provider = new GoogleAuthProvider();
 const db = initializeFirestore(app, {
-  localCache: persistentMultipleTabManager()
+  localCache: persistentLocalCache({
+    tabManager: persistentMultipleTabManager(),
+    cacheSizeBytes: 15 * 1024 * 1024
+  })
 });
 
 // when user selects a group:
@@ -138,7 +143,7 @@ onAuthStateChanged(auth, (user) => {
 
 // Load Groups
 async function loadGroups() {
-  const q = query(collection(db, "groups"), orderBy("createdAt", "desc"));
+  const q = query(collection(db, "groups"), orderBy("createdAt", "desc"), limit(50));
   
   onSnapshot(q, (snapshot) => {
     if (snapshot.empty) {
@@ -151,15 +156,17 @@ async function loadGroups() {
     }
 
     groupsContainer.innerHTML = "";
+    const fragment = document.createDocumentFragment();
     snapshot.forEach((doc) => {
       const group = doc.data();
-      renderGroupCard(doc.id, group);
+      renderGroupCard(doc.id, group, fragment);
     });
+    groupsContainer.appendChild(fragment);
   });
 }
 
 // Render Group Card
-function renderGroupCard(groupId, group) {
+function renderGroupCard(groupId, group, container = groupsContainer) {
   const card = document.createElement("div");
   card.className = "group-card";
   card.setAttribute("data-color", group.color || "indigo");
@@ -187,7 +194,7 @@ function renderGroupCard(groupId, group) {
     </div>
   `;
 
-  groupsContainer.appendChild(card);
+  container.appendChild(card);
 }
 
 // Get group icon based on color
