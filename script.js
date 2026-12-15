@@ -164,10 +164,7 @@ const POSTS_PAGE_SIZE = 40;
 const renderedPosts = new Set();
 const unitPostsMap = new Map();
 let unsubscribePosts = null;
-let oldestLoadedTs = null;
-let hasMoreOlderPosts = false;
-let loadedOlderPages = false;
-let isLoadingOlder = false;
+let visiblePostLimit = POSTS_PAGE_SIZE;
 
 function normalizeRawText(value) {
   return typeof value === "string" ? value.replace(/\r\n?/g, "\n").trim() : "";
@@ -175,9 +172,10 @@ function normalizeRawText(value) {
 
 function updateLoadOlderButton() {
   if (!loadOlderBtn) return;
-  loadOlderBtn.style.display = hasMoreOlderPosts && !isSearching ? "inline-block" : "none";
-  loadOlderBtn.disabled = isLoadingOlder;
-  loadOlderBtn.textContent = isLoadingOlder ? "Loading older..." : "↑ Load older messages";
+  const hasOlderInDOM = unitPostsMap.size > renderedPosts.size;
+  loadOlderBtn.style.display = hasOlderInDOM && !isSearching ? "inline-block" : "none";
+  loadOlderBtn.disabled = false;
+  loadOlderBtn.textContent = "↑ Load older messages";
 }
 
 function clearPostsView() {
@@ -211,8 +209,6 @@ import {
   onSnapshot,
   query,
   orderBy,
-  limitToLast,
-  endBefore,
   setDoc,
   getDoc,
   where,
@@ -378,9 +374,7 @@ onAuthStateChanged(auth, (user) => {
     currentUser = null;
     stopPostsListener();
     unitPostsMap.clear();
-    oldestLoadedTs = null;
-    hasMoreOlderPosts = false;
-    loadedOlderPages = false;
+    visiblePostLimit = POSTS_PAGE_SIZE;
     updateLoadOlderButton();
     clearPostsView();
     userInfo.innerHTML = "";
@@ -1224,15 +1218,21 @@ window.addComment = async function(postId) {
 
 function renderPostsFromCache() {
   clearPostsView();
-  const posts = Array.from(unitPostsMap.values()).sort((a, b) => Number(a.ts || 0) - Number(b.ts || 0));
-  if (posts.length === 0) return;
+  const allPosts = Array.from(unitPostsMap.values()).sort((a, b) => Number(a.ts || 0) - Number(b.ts || 0));
+  if (allPosts.length === 0) {
+    updateLoadOlderButton();
+    return;
+  }
 
+  const startIdx = Math.max(0, allPosts.length - visiblePostLimit);
+  const visiblePosts = allPosts.slice(startIdx);
   const fragment = document.createDocumentFragment();
-  posts.forEach((p) => {
+  visiblePosts.forEach((p) => {
     renderPost(p.id, p, { targetContainer: fragment, pendingWrite: !!p._pendingWrite });
   });
   postsDiv.appendChild(fragment);
   postsDiv.scrollTop = postsDiv.scrollHeight;
+  updateLoadOlderButton();
 }
 
 function removePostFromDOM(docId) {
@@ -1272,63 +1272,40 @@ function toCompactPostRecord(docId, docData, pendingWrite) {
   return record;
 }
 
-async function loadOlderPosts() {
-  if (!currentUnit || !selectedGroupId || !hasMoreOlderPosts || isLoadingOlder || oldestLoadedTs === null) {
+function loadOlderPosts() {
+  if (!currentUnit || !selectedGroupId || isSearching) return;
+
+  const allPosts = Array.from(unitPostsMap.values()).sort((a, b) => Number(a.ts || 0) - Number(b.ts || 0));
+  const missingCount = allPosts.length - renderedPosts.size;
+  if (missingCount <= 0) {
+    updateLoadOlderButton();
     return;
   }
 
-  isLoadingOlder = true;
-  updateLoadOlderButton();
+  visiblePostLimit += POSTS_PAGE_SIZE;
+  const prevScrollHeight = postsDiv.scrollHeight;
+  const startIdx = Math.max(0, allPosts.length - visiblePostLimit);
+  const fragment = document.createDocumentFragment();
 
-  try {
-    const olderQuery = query(
-      collection(db, "posts"),
-      ...buildPostsBaseConstraints(),
-      orderBy("ts", "asc"),
-      endBefore(oldestLoadedTs),
-      limitToLast(POSTS_PAGE_SIZE)
-    );
-    const snap = await getDocs(olderQuery);
-
-    if (snap.empty) {
-      hasMoreOlderPosts = false;
-      return;
+  for (let i = startIdx; i < allPosts.length; i++) {
+    const p = allPosts[i];
+    if (!renderedPosts.has(p.id)) {
+      renderPost(p.id, p, { targetContainer: fragment, pendingWrite: !!p._pendingWrite });
     }
-
-    loadedOlderPages = true;
-    hasMoreOlderPosts = snap.docs.length === POSTS_PAGE_SIZE;
-    oldestLoadedTs = snap.docs[0].data().ts ?? oldestLoadedTs;
-
-    const prevScrollHeight = postsDiv.scrollHeight;
-    const fragment = document.createDocumentFragment();
-    snap.docs.forEach((docu) => {
-      const docData = docu.data();
-      const docId = docu.id;
-      if (docData.isTemp || docData.deleted) return;
-      unitPostsMap.set(docId, toCompactPostRecord(docId, docData, false));
-      if (!isSearching && !renderedPosts.has(docId)) {
-        renderPost(docId, docData, { targetContainer: fragment, pendingWrite: false });
-      }
-    });
-
-    if (fragment.childNodes.length > 0) {
-      postsDiv.insertBefore(fragment, postsDiv.firstChild);
-      postsDiv.scrollTop = postsDiv.scrollHeight - prevScrollHeight;
-    }
-  } catch (error) {
-    console.error("Error loading older posts:", error);
-    alert("Error loading older posts: " + error.message);
-  } finally {
-    isLoadingOlder = false;
-    updateLoadOlderButton();
   }
+
+  if (fragment.childNodes.length > 0) {
+    postsDiv.insertBefore(fragment, postsDiv.firstChild);
+    postsDiv.scrollTop = postsDiv.scrollHeight - prevScrollHeight;
+  }
+  updateLoadOlderButton();
 }
 
 if (loadOlderBtn) {
   loadOlderBtn.addEventListener("click", loadOlderPosts);
 }
 
-// Listen for latest posts page (bounded memory & bandwidth)
+// Listen for posts using existing Firestore composite indexes
 function listenPosts() {
   if (!currentUnit) {
     console.log("No current unit selected");
@@ -1342,50 +1319,27 @@ function listenPosts() {
 
   stopPostsListener();
   unitPostsMap.clear();
-  oldestLoadedTs = null;
-  hasMoreOlderPosts = false;
-  loadedOlderPages = false;
+  visiblePostLimit = POSTS_PAGE_SIZE;
   updateLoadOlderButton();
   clearPostsView();
 
   const q = query(
     collection(db, "posts"),
     ...buildPostsBaseConstraints(),
-    orderBy("ts", "asc"),
-    limitToLast(POSTS_PAGE_SIZE)
+    orderBy("ts", "asc")
   );
 
   unsubscribePosts = onSnapshot(q, { includeMetadataChanges: true }, (snapshot) => {
     const changes = snapshot.docChanges({ includeMetadataChanges: true });
     const isInitialBatch = renderedPosts.size === 0 && !isSearching;
-    const fragment = isInitialBatch ? document.createDocumentFragment() : null;
     let shouldScrollToBottom = false;
-    const hasAddedChange = changes.some((c) => c.type === "added");
-
-    if (!loadedOlderPages && snapshot.docs.length > 0) {
-      oldestLoadedTs = snapshot.docs[0].data().ts ?? null;
-      hasMoreOlderPosts = snapshot.docs.length >= POSTS_PAGE_SIZE;
-    } else if (snapshot.docs.length === 0) {
-      hasMoreOlderPosts = false;
-    }
-    updateLoadOlderButton();
 
     changes.forEach((change) => {
       const docData = change.doc.data();
       const docId = change.doc.id;
       const pendingWrite = change.doc.metadata.hasPendingWrites;
 
-      if (change.type === "removed") {
-        // Ignore sliding-window eviction when user explicitly loaded older pages
-        if (loadedOlderPages && hasAddedChange && change.oldIndex === 0) {
-          return;
-        }
-        unitPostsMap.delete(docId);
-        if (!isSearching) removePostFromDOM(docId);
-        return;
-      }
-
-      if (docData.isTemp || docData.deleted) {
+      if (change.type === "removed" || docData.isTemp || docData.deleted) {
         unitPostsMap.delete(docId);
         if (!isSearching) removePostFromDOM(docId);
         return;
@@ -1393,28 +1347,25 @@ function listenPosts() {
 
       unitPostsMap.set(docId, toCompactPostRecord(docId, docData, pendingWrite));
 
-      if (isSearching) return;
+      if (isSearching || isInitialBatch) return;
 
       if (change.type === "added") {
-        if (fragment) {
-          renderPost(docId, docData, { targetContainer: fragment, pendingWrite });
-        } else {
-          renderPost(docId, docData, { pendingWrite });
-        }
+        visiblePostLimit += 1;
+        renderPost(docId, docData, { pendingWrite });
         shouldScrollToBottom = true;
       } else if (change.type === "modified") {
         if (renderedPosts.has(docId)) {
           updatePostCard(docId, docData, pendingWrite);
-        } else {
-          renderPost(docId, docData, { targetContainer: fragment || postsDiv, pendingWrite });
-          shouldScrollToBottom = true;
         }
       }
     });
 
-    if (fragment && fragment.childNodes.length > 0) {
-      postsDiv.appendChild(fragment);
+    if (isInitialBatch && !isSearching && unitPostsMap.size > 0) {
+      renderPostsFromCache();
+      return;
     }
+
+    updateLoadOlderButton();
     if (shouldScrollToBottom && !isSearching) {
       postsDiv.scrollTop = postsDiv.scrollHeight;
     }
